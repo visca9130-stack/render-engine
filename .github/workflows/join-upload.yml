@@ -136,7 +136,8 @@ jobs:
           RUN: ${{ inputs.render_run }}
         run: |
           set -euo pipefail
-          rm -rf "$W"
+          # Empty the work folder (the folder itself may belong to root, so keep it).
+          find "$W" -mindepth 1 -delete 2>/dev/null || rm -rf "${W:?}"/* || true
           N=0
           for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --jq '.artifacts[].id'); do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" >/dev/null
