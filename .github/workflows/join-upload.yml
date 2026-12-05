@@ -47,10 +47,19 @@ jobs:
           private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
           content-key: ${{ secrets.CONTENT_SSH_KEY }}
 
+      # A 4K episode is ~5 GB; joining needs room for the pieces and the result,
+      # so work on the runner's large scratch disk (/mnt) when it has one.
+      - name: Make room
+        run: |
+          if [ -d /mnt ] && sudo mkdir -p /mnt/w 2>/dev/null && sudo chown "$(id -u):$(id -g)" /mnt/w; then W=/mnt/w; else W="$RUNNER_TEMP/w"; mkdir -p "$W"; fi
+          echo "W=$W" >> "$GITHUB_ENV"
+          rm -rf work/public work/.git
+          df -h "$W" | tail -1
+
       - name: Collect the sealed pieces
         uses: actions/download-artifact@v4
         with:
-          path: sealed
+          path: ${{ env.W }}/sealed
           merge-multiple: true
           run-id: ${{ inputs.render_run }}
           github-token: ${{ github.token }}
@@ -61,12 +70,12 @@ jobs:
         run: |
           set -euo pipefail
           source "$GITHUB_WORKSPACE/engine/engine.sh"
-          P="$RUNNER_TEMP/parts"; mkdir -p "$P" "$RUNNER_TEMP/out"
-          NP=$(ls sealed/part-*.key | wc -l); NS=$(ls sealed/sound-*.key | wc -l)
+          P="$W/parts"; S="$W/sealed"; mkdir -p "$P" "$W/out"
+          NP=$(ls "$S"/part-*.key | wc -l); NS=$(ls "$S"/sound-*.key | wc -l)
           echo "$NP picture pieces, $NS sound pieces"
           [ "$NS" -eq 8 ] || { echo "::error::Expected 8 sound pieces"; exit 1; }
-          for k in sealed/part-*.key;  do n=$(basename "$k" .key); unseal "sealed/$n" "$P/$n.mp4"; done
-          for k in sealed/sound-*.key; do n=$(basename "$k" .key); unseal "sealed/$n" "$P/$n.wav"; done
+          for k in "$S"/part-*.key;  do n=$(basename "$k" .key); unseal "$S/$n" "$P/$n.mp4"; done
+          for k in "$S"/sound-*.key; do n=$(basename "$k" .key); unseal "$S/$n" "$P/$n.wav"; done
           ( cd "$P" && for f in $(ls part-*.mp4 | sort);  do echo "file '$f'"; done ) > "$P/list.txt"
           ( cd "$P" && for f in $(ls sound-*.wav | sort); do echo "file '$f'"; done ) > "$P/audio.txt"
           cd work
@@ -75,16 +84,16 @@ jobs:
           npx remotion ffmpeg -y -hide_banner -loglevel error \
             -f concat -safe 0 -i "$P/list.txt" -i "$P/sound.wav" \
             -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 320k -movflags +faststart -shortest \
-            "$RUNNER_TEMP/out/video.mp4"
+            "$W/out/video.mp4"
           rm -rf "$P"
           npx remotion ffprobe -v error -show_entries stream=codec_type,width,height,nb_frames \
-            -show_entries format=duration,size -of compact "$RUNNER_TEMP/out/video.mp4"
+            -show_entries format=duration,size -of compact "$W/out/video.mp4"
 
       - name: Push to YouTube (resumes after network errors)
         if: env.T_SESSION_URL != ''
         run: |
           set -uo pipefail
-          FILE="$RUNNER_TEMP/out/video.mp4"
+          FILE="$W/out/video.mp4"
           SIZE=$(stat -c %s "$FILE")
           echo "Uploading $SIZE bytes"
           OFFSET=0
@@ -127,7 +136,7 @@ jobs:
           RUN: ${{ inputs.render_run }}
         run: |
           set -euo pipefail
-          rm -rf sealed "$RUNNER_TEMP/out"
+          rm -rf "$W"
           N=0
           for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --jq '.artifacts[].id'); do
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" >/dev/null
