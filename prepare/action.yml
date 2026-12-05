@@ -1,0 +1,51 @@
+name: Prepare
+description: Open the sealed ticket, fetch the private project and install it. Prints no project content.
+
+inputs:
+  ticket:
+    description: Sealed ticket
+    required: true
+  private-key:
+    description: ENGINE_PRIVATE_KEY secret
+    required: true
+  content-token:
+    description: CONTENT_TOKEN secret (read access to the private project)
+    required: true
+  browser:
+    description: "Also install the render browser ('true' or 'false')"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Open the sealed ticket and fetch the project
+      shell: bash
+      env:
+        TICKET: ${{ inputs.ticket }}
+        ENGINE_PRIVATE_KEY: ${{ inputs.private-key }}
+        CONTENT_TOKEN: ${{ inputs.content-token }}
+      run: |
+        set -euo pipefail
+        source "$GITHUB_WORKSPACE/engine/engine.sh"
+        open_ticket
+        # GITHUB_ENV values only apply from the next step, so read them back here.
+        while IFS='=' read -r k v; do case "$k" in T_*) export "$k=$v" ;; esac; done < "$GITHUB_ENV"
+        fetch_project
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: work/package-lock.json
+
+    - name: Install
+      shell: bash
+      working-directory: work
+      run: npm ci --no-audit --no-fund --loglevel=error > /dev/null
+
+    - name: Install the render browser
+      if: inputs.browser == 'true'
+      shell: bash
+      working-directory: work
+      run: npx remotion browser ensure > /dev/null 2>&1

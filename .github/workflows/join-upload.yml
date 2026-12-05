@@ -1,0 +1,136 @@
+# Unlocks the sealed pieces of a finished "Render" run, joins them, and pushes the
+# result straight to YouTube through the one-time upload link inside the sealed
+# ticket. The finished video is never stored or printed here.
+#
+# When YouTube confirms, every sealed piece of the render run is deleted at once.
+# If the upload fails, the sealed pieces stay (GitHub deletes them after 1 day),
+# so this can be run again with a fresh ticket without rendering again.
+#
+# A ticket without an upload link is a test: the video is joined and checked,
+# then everything is deleted.
+
+name: Join and upload
+run-name: Join and upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      render_run:
+        description: "Run id of the finished Render run"
+        required: true
+        type: string
+      ticket:
+        description: "Sealed ticket (with the upload link)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: join
+  cancel-in-progress: false
+
+jobs:
+  join:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+      - uses: ./engine/prepare
+        with:
+          ticket: ${{ inputs.ticket }}
+          private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
+          content-token: ${{ secrets.CONTENT_TOKEN }}
+
+      - name: Collect the sealed pieces
+        uses: actions/download-artifact@v4
+        with:
+          path: sealed
+          merge-multiple: true
+          run-id: ${{ inputs.render_run }}
+          github-token: ${{ github.token }}
+
+      - name: Unlock and join
+        env:
+          ENGINE_PRIVATE_KEY: ${{ secrets.ENGINE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/engine/engine.sh"
+          P="$RUNNER_TEMP/parts"; mkdir -p "$P" "$RUNNER_TEMP/out"
+          NP=$(ls sealed/part-*.key | wc -l); NS=$(ls sealed/sound-*.key | wc -l)
+          echo "$NP picture pieces, $NS sound pieces"
+          [ "$NS" -eq 8 ] || { echo "::error::Expected 8 sound pieces"; exit 1; }
+          for k in sealed/part-*.key;  do n=$(basename "$k" .key); unseal "sealed/$n" "$P/$n.mp4"; done
+          for k in sealed/sound-*.key; do n=$(basename "$k" .key); unseal "sealed/$n" "$P/$n.wav"; done
+          ( cd "$P" && for f in $(ls part-*.mp4 | sort);  do echo "file '$f'"; done ) > "$P/list.txt"
+          ( cd "$P" && for f in $(ls sound-*.wav | sort); do echo "file '$f'"; done ) > "$P/audio.txt"
+          cd work
+          npx remotion ffmpeg -y -hide_banner -loglevel error -f concat -safe 0 -i "$P/audio.txt" -c:a pcm_s16le "$P/sound.wav"
+          # Pictures are copied as-is (no quality loss); the sound is encoded once to AAC.
+          npx remotion ffmpeg -y -hide_banner -loglevel error \
+            -f concat -safe 0 -i "$P/list.txt" -i "$P/sound.wav" \
+            -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 320k -movflags +faststart -shortest \
+            "$RUNNER_TEMP/out/video.mp4"
+          rm -rf "$P"
+          npx remotion ffprobe -v error -show_entries stream=codec_type,width,height,nb_frames \
+            -show_entries format=duration,size -of compact "$RUNNER_TEMP/out/video.mp4"
+
+      - name: Push to YouTube (resumes after network errors)
+        if: env.T_SESSION_URL != ''
+        run: |
+          set -uo pipefail
+          FILE="$RUNNER_TEMP/out/video.mp4"
+          SIZE=$(stat -c %s "$FILE")
+          echo "Uploading $SIZE bytes"
+          OFFSET=0
+          for ATTEMPT in 1 2 3 4 5 6 7 8; do
+            if [ "$OFFSET" -eq 0 ]; then
+              CODE=$(curl -sS -o "$RUNNER_TEMP/resp.json" -w '%{http_code}' -X PUT "$T_SESSION_URL" \
+                -H "Content-Type: video/mp4" --upload-file "$FILE" 2>/dev/null || echo 000)
+            else
+              REMAIN=$(( SIZE - OFFSET ))
+              CODE=$(tail -c "$REMAIN" "$FILE" | curl -sS -o "$RUNNER_TEMP/resp.json" -w '%{http_code}' -X PUT "$T_SESSION_URL" \
+                -H "Content-Type: video/mp4" -H "Content-Length: $REMAIN" \
+                -H "Content-Range: bytes $OFFSET-$(( SIZE - 1 ))/$SIZE" --data-binary @- 2>/dev/null || echo 000)
+            fi
+            echo "Attempt $ATTEMPT: HTTP $CODE"
+            if [ "$CODE" = "200" ] || [ "$CODE" = "201" ]; then
+              echo "YouTube confirmed the upload."
+              exit 0
+            fi
+            if [ "$CODE" = "404" ] || [ "$CODE" = "410" ]; then
+              echo "::error::The upload link expired or was cancelled; a new ticket is needed. Sealed pieces are kept for 1 day."
+              exit 1
+            fi
+            sleep $(( ATTEMPT * 10 ))
+            HDR=$(curl -sS -D - -o /dev/null -X PUT "$T_SESSION_URL" -H "Content-Length: 0" -H "Content-Range: bytes */$SIZE" 2>/dev/null || true)
+            if echo "$HDR" | head -1 | grep -qE ' 20[01]'; then
+              echo "YouTube already has the whole file."
+              exit 0
+            fi
+            RANGE=$(echo "$HDR" | tr -d '\r' | awk -F'[=-]' 'tolower($0) ~ /^range:/ {print $NF}')
+            if [ -n "$RANGE" ]; then OFFSET=$(( RANGE + 1 )); else OFFSET=0; fi
+            echo "YouTube has $OFFSET bytes; resuming"
+          done
+          echo "::error::Upload did not finish after 8 attempts. Sealed pieces are kept for 1 day."
+          exit 1
+
+      # Burn: only after YouTube confirmed (or after a successful test).
+      - name: Delete every sealed piece of the render run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.render_run }}
+        run: |
+          set -euo pipefail
+          rm -rf sealed "$RUNNER_TEMP/out"
+          N=0
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --jq '.artifacts[].id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" >/dev/null
+            N=$((N + 1))
+          done
+          echo "Deleted $N sealed pieces."

@@ -1,0 +1,142 @@
+# Renders a project in pieces across up to 20 machines at once.
+#
+# The only input is a sealed ticket (encrypted). Each machine unlocks it, fetches
+# the private project with CONTENT_TOKEN, renders its piece, and stores the piece
+# SEALED (encrypted) as a run artifact that GitHub deletes after 1 day.
+# Nothing readable is ever stored or printed here.
+#
+# "Join and upload" then unlocks the pieces, joins them and sends the result on.
+
+name: Render
+run-name: Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      ticket:
+        description: "Sealed ticket"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      frames: ${{ steps.plan.outputs.frames }}
+      chunks: ${{ steps.plan.outputs.chunks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+      - uses: ./engine/prepare
+        with:
+          ticket: ${{ inputs.ticket }}
+          private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
+          content-token: ${{ secrets.CONTENT_TOKEN }}
+      - name: Read the length and split it
+        id: plan
+        working-directory: work
+        run: |
+          set -euo pipefail
+          OUT=$(NO_COLOR=1 FORCE_COLOR=0 npx remotion compositions "$T_EPISODE" 2>&1 | sed 's/\x1b\[[0-9;]*m//g') || true
+          FRAMES=$(awk -v id="$T_EPISODE" '$1 == id { print $4 }' <<<"$OUT")
+          if ! [[ "$FRAMES" =~ ^[0-9]+$ ]]; then echo "::error::Project not found in the ticket's repo"; exit 1; fi
+          N=$T_MACHINES
+          MAXN=$(( (FRAMES + 59) / 60 )); if [ "$N" -gt "$MAXN" ]; then N=$MAXN; fi
+          echo "frames=$FRAMES" >> "$GITHUB_OUTPUT"
+          echo "chunks=$(jq -cn --argjson n "$N" '[range($n)]')" >> "$GITHUB_OUTPUT"
+          echo "$FRAMES frames on $N picture machines + 8 sound machines"
+
+  chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: true
+      matrix:
+        index: ${{ fromJSON(needs.plan.outputs.chunks) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+      - uses: ./engine/prepare
+        with:
+          ticket: ${{ inputs.ticket }}
+          private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
+          content-token: ${{ secrets.CONTENT_TOKEN }}
+          browser: "true"
+      - name: Render this machine's pictures
+        working-directory: work
+        env:
+          FRAMES: ${{ needs.plan.outputs.frames }}
+          COUNT: ${{ strategy.job-total }}
+          INDEX: ${{ matrix.index }}
+        run: |
+          set -euo pipefail
+          START=$(( FRAMES * INDEX / COUNT ))
+          END=$(( FRAMES * (INDEX + 1) / COUNT - 1 ))
+          echo "Machine $INDEX of $COUNT: frames $START-$END"
+          EXTRA=""; if [ -n "$T_SCALE" ]; then EXTRA="--scale=$T_SCALE"; fi
+          # swangle = software WebGL (no GPU here). Silent: the sound is rendered by the sound machines.
+          npx remotion render "$T_EPISODE" "$RUNNER_TEMP/piece.mp4" --frames="$START-$END" \
+            --muted --concurrency=100% --gl=swangle --log=error $EXTRA
+          source "$GITHUB_WORKSPACE/engine/engine.sh"
+          seal "$RUNNER_TEMP/piece.mp4" "$(printf 'part-%02d' "$INDEX")"
+          echo "Piece sealed."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.index }}
+          path: sealed/
+          retention-days: 1
+          compression-level: 0
+
+  # The soundtrack in 8 slices (at 30 fps and 48 kHz a frame is exactly 1600 samples,
+  # so the slices join without gaps).
+  sound:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        index: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+      - uses: ./engine/prepare
+        with:
+          ticket: ${{ inputs.ticket }}
+          private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
+          content-token: ${{ secrets.CONTENT_TOKEN }}
+          browser: "true"
+      - name: Render this machine's sound
+        working-directory: work
+        env:
+          FRAMES: ${{ needs.plan.outputs.frames }}
+          COUNT: ${{ strategy.job-total }}
+          INDEX: ${{ matrix.index }}
+        run: |
+          set -euo pipefail
+          START=$(( FRAMES * INDEX / COUNT ))
+          END=$(( FRAMES * (INDEX + 1) / COUNT - 1 ))
+          echo "Sound machine $INDEX of $COUNT: frames $START-$END"
+          npx remotion render "$T_EPISODE" "$RUNNER_TEMP/sound.wav" --codec=wav --frames="$START-$END" --log=error
+          source "$GITHUB_WORKSPACE/engine/engine.sh"
+          seal "$RUNNER_TEMP/sound.wav" "$(printf 'sound-%02d' "$INDEX")"
+          echo "Sound sealed."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sound-${{ matrix.index }}
+          path: sealed/
+          retention-days: 1
+          compression-level: 0
