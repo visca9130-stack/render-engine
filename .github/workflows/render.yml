@@ -1,7 +1,7 @@
 # Renders a project in pieces across up to 20 machines at once.
 #
 # The only input is a sealed ticket (encrypted). Each machine unlocks it, fetches
-# the private project with CONTENT_TOKEN, renders its piece, and stores the piece
+# the private project with a read-only deploy key, renders its piece, and stores the piece
 # SEALED (encrypted) as a run artifact that GitHub deletes after 1 day.
 # Nothing readable is ever stored or printed here.
 #
@@ -41,7 +41,7 @@ jobs:
         with:
           ticket: ${{ inputs.ticket }}
           private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
-          content-token: ${{ secrets.CONTENT_TOKEN }}
+          content-key: ${{ secrets.CONTENT_SSH_KEY }}
       - name: Read the length and split it
         id: plan
         working-directory: work
@@ -72,7 +72,7 @@ jobs:
         with:
           ticket: ${{ inputs.ticket }}
           private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
-          content-token: ${{ secrets.CONTENT_TOKEN }}
+          content-key: ${{ secrets.CONTENT_SSH_KEY }}
           browser: "true"
       - name: Render this machine's pictures
         working-directory: work
@@ -117,7 +117,7 @@ jobs:
         with:
           ticket: ${{ inputs.ticket }}
           private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
-          content-token: ${{ secrets.CONTENT_TOKEN }}
+          content-key: ${{ secrets.CONTENT_SSH_KEY }}
           browser: "true"
       - name: Render this machine's sound
         working-directory: work

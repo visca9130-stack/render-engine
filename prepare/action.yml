@@ -8,8 +8,8 @@ inputs:
   private-key:
     description: ENGINE_PRIVATE_KEY secret
     required: true
-  content-token:
-    description: CONTENT_TOKEN secret (read access to the private project)
+  content-key:
+    description: CONTENT_SSH_KEY secret (read-only deploy key of the private project)
     required: true
   browser:
     description: "Also install the render browser ('true' or 'false')"
@@ -24,7 +24,7 @@ runs:
       env:
         TICKET: ${{ inputs.ticket }}
         ENGINE_PRIVATE_KEY: ${{ inputs.private-key }}
-        CONTENT_TOKEN: ${{ inputs.content-token }}
+        CONTENT_SSH_KEY: ${{ inputs.content-key }}
       run: |
         set -euo pipefail
         source "$GITHUB_WORKSPACE/engine/engine.sh"

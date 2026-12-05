@@ -67,13 +67,19 @@ open_ticket() {
   echo "Ticket opened."
 }
 
-# fetch_project: shallow-clones the private project into ./work using CONTENT_TOKEN.
+# fetch_project: shallow-clones the private project into ./work with the read-only
+# deploy key CONTENT_SSH_KEY (it can read that one repo and nothing else).
 fetch_project() {
-  [ -n "${CONTENT_TOKEN:-}" ] || _fail "CONTENT_TOKEN secret is missing"
-  git clone --quiet --depth 1 --branch "$T_REF" \
-    "https://x-access-token:${CONTENT_TOKEN}@github.com/${T_REPO}.git" work 2>/dev/null \
-    || _fail "Could not fetch the project (check CONTENT_TOKEN)"
+  [ -n "${CONTENT_SSH_KEY:-}" ] || _fail "CONTENT_SSH_KEY secret is missing"
+  local dir="$RUNNER_TEMP/ssh"
+  mkdir -p "$dir"; chmod 700 "$dir"
+  ( umask 077; printf '%s
+' "$CONTENT_SSH_KEY" > "$dir/key" )
+  # GitHub's published SSH host key, so the clone cannot be redirected elsewhere.
+  echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$dir/known_hosts"
+  GIT_SSH_COMMAND="ssh -i $dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes"     git clone --quiet --depth 1 --branch "$T_REF" "git@github.com:${T_REPO}.git" work 2>/dev/null     || _fail "Could not fetch the project (check CONTENT_SSH_KEY and the deploy key)"
   git -C work remote remove origin
+  rm -f "$dir/key"
   echo "Project fetched."
 }
 

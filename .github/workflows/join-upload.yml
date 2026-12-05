@@ -45,7 +45,7 @@ jobs:
         with:
           ticket: ${{ inputs.ticket }}
           private-key: ${{ secrets.ENGINE_PRIVATE_KEY }}
-          content-token: ${{ secrets.CONTENT_TOKEN }}
+          content-key: ${{ secrets.CONTENT_SSH_KEY }}
 
       - name: Collect the sealed pieces
         uses: actions/download-artifact@v4
